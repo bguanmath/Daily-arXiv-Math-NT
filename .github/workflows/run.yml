@@ -5,7 +5,7 @@ name: arXiv-daily-ai-enhanced
 
 on:
   schedule:
-    - cron: "0 19 * * *"
+    - cron: "17 18 * * *"
   workflow_dispatch:
 
 env:
