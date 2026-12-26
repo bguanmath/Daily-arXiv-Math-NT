@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict
 from queue import Queue
 from threading import Lock
+from pydantic import ValidationError
 
 import dotenv
 import argparse
@@ -39,7 +40,7 @@ def process_single_item(chain, item: Dict, language: str) -> Dict:
             "content": item['summary']
         })
         item['AI'] = response.model_dump()
-    except langchain_core.exceptions.OutputParserException as e:
+    except (langchain_core.exceptions.OutputParserException, ValidationError) as e:
         # 尝试从错误信息中提取 JSON 字符串并修复
         error_msg = str(e)
         if "Function Structure arguments:" in error_msg:
