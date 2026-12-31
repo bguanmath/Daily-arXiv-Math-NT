@@ -1,0 +1,428 @@
+# 仅手动触发。内嵌 106 个 arXiv 编号、主分类和 31 份已恢复的中文分析。
+# 结果只推送到新分支，确认差异后在同一仓库创建并合并 PR。
+name: Backfill 2026-12-29
+"on":
+  workflow_dispatch:
+    inputs:
+      generate_ai:
+        description: '生成并提交到新分支（调用当前配置的模型 API，可能收费。不勾选只预览）'
+        required: false
+        type: boolean
+        default: false
+      repair_other_days:
+        description: '同时修复 12 月 30 和 31 日其余缺失的 AI 摘要（增加调用量）'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: backfill-arxiv-2026-12-29
+  cancel-in-progress: false
+
+jobs:
+  restore:
+    if: github.ref == 'refs/heads/main' && github.repository == 'bguanmath/Daily-arXiv-Math-NT'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+      - name: Install uv
+        if: inputs.generate_ai
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Install project dependencies
+        if: inputs.generate_ai
+        run: uv sync --frozen
+      - name: Prepare repair program
+        run: |
+          cat > "$RUNNER_TEMP/backfill.py" <<'PYTHON'
+          """One-off repair for bguanmath/Daily-arXiv-Math-NT. Run from the repository root."""
+          import os, json, sys, re, time, subprocess, urllib.request, urllib.parse, urllib.error
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          root = Path.cwd()
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          data = root / "data"
+          date = "2026-12-29"
+          others = ["2026-12-30", "2026-12-31"]
+          cross = "2612.45344"
+          fields = ("tldr", "motivation", "method", "result", "conclusion")
+          do_ai = os.environ["GENERATE_AI"] == "true"
+          all_days = os.environ["REPAIR_OTHER_DAYS"] == "true"
+
+          def read(path):
+              with path.open(encoding="utf-8") as f:
+                  return [json.loads(s) for s in f if s.strip()]
+
+          def write(path, rows):
+              with path.open("w", encoding="utf-8") as f:
+                  for row in rows:
+                      print(json.dumps(row, ensure_ascii=False), file=f)
+
+          def raw(d):
+              return data / f"{d}.jsonl"
+
+          def enhanced(d):
+              return data / f"{d}_AI_enhanced_Chinese.jsonl"
+
+          def good(ai):
+              return isinstance(ai, dict) and all(isinstance(ai.get(k), str) and
+                  ai[k].strip() not in ("", "Error", "...", "…") for k in fields)
+
+          def check(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
+
+          def report(line):
+              print(line, flush=True)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+                  print(line + "\n", file=out)
+
+          def fetch(ids):
+              # GET batches of at most 40 IDs. Only one active connection.
+              result = {}
+              for start in range(0, len(ids), 40):
+                  if start:
+                      time.sleep(4)
+                  batch = ids[start:start + 40]
+                  q = urllib.parse.urlencode({"id_list": ",".join(batch), "max_results": len(batch)})
+                  req = urllib.request.Request("https://export.arxiv.org/api/query?" + q, headers={
+                      "User-Agent":"Daily-arXiv-Math-NT-backfill/1.0 (+https://github.com/bguanmath/Daily-arXiv-Math-NT)"})
+                  for attempt in range(4):
+                      delay = 65 * (attempt + 1)
+                      try:
+                          with urllib.request.urlopen(req, timeout=90) as r:
+                              doc = ET.fromstring(r.read())
+                          break
+                      except urllib.error.HTTPError as exc:
+                          if exc.code not in (429, 500, 502, 503, 504) or attempt == 3:
+                              raise
+                          value = exc.headers.get("Retry-After")
+                          if value:
+                              if not value.isdigit() or int(value) > 600:
+                                  raise
+                              delay = max(delay, int(value))
+                      except (urllib.error.URLError, TimeoutError, ET.ParseError):
+                          if attempt == 3:
+                              raise
+                      print(f"arXiv 暂时不可用，等待 {delay} 秒。", flush=True)
+                      time.sleep(delay)
+                  for e in doc.findall("{*}entry"):
+                      def txt(el):
+                          return " ".join((el.text or "").split()) if el is not None else ""
+                      pid = re.sub(r"v[0-9]+$", "", txt(e.find("{*}id")).split("/")[-1])
+                      if pid not in batch:
+                          continue
+                      cats = [c.get("term") for c in e.findall("{*}category") if c.get("term")]
+                      first = targets[pid]
+                      authors = [txt(a) for a in e.findall("{*}author/{*}name") if txt(a)]
+                      title, summary = txt(e.find("{*}title")), txt(e.find("{*}summary"))
+                      check(title and authors and summary, f"arXiv 元数据缺失 {pid}")
+                      result[pid] = dict(id=pid, categories=[first]+[c for c in cats if c != first],
+                          pdf="https://arxiv.org/pdf/"+pid, abs="https://arxiv.org/abs/"+pid,
+                          title=title, authors=authors, summary=summary)
+                  missing = set(batch) - result.keys()
+                  check(not missing, f"arXiv 未返回这些编号，停止写入 {sorted(missing)}")
+              return result
+
+          manifest = read(tmp / "arxiv-input.jsonl")
+          targets = {row["id"]:row["primary"] for row in manifest}
+          cache = {row["id"]:row["AI"] for row in manifest if "AI" in row}
+          check(len(targets) == len(manifest) == 106 and len(cache) == 31 and
+                all(map(good, cache.values())), "补录清单不完整")
+          check(all(re.fullmatch(r"2612\.\d{5}", pid) for pid in targets), "编号格式有误")
+          # Only use known historical files. Do not rewrite raw Dec 30/31 data, including repeats.
+          rows = {d: read(enhanced(d)) for d in others}
+          for d in others:
+              a = [p["id"] for p in rows[d]]
+              check(len(a) == len(set(a)) and set(a) == {p["id"] for p in read(raw(d))},
+                    d + " 原始和增强文件不匹配，请先检查")
+          existing = {p["id"] for d in others for p in rows[d]}
+          check(cross in {p["id"] for p in rows[others[0]]}, "跨日条目位置发生了变化")
+          todo = [pid for pid in targets if pid not in existing]
+          check(len(todo) == 105, "30 或 31 日与清单的重叠发生了变化，请先重新核对")
+          old = {}
+          if raw(date).exists():
+              old = {p["id"]:p for p in read(raw(date))}
+              check(set(old) == set(todo), "已有 29 日原始文件与清单不同，未覆盖")
+          if enhanced(date).exists():
+              check(old, "已有 29 日增强文件但缺原始文件，未覆盖")
+              rows[date] = read(enhanced(date))
+              check(len(rows[date]) == len(todo) and {p["id"] for p in rows[date]} == set(todo),
+                    "已有 29 日增强文件与清单不同，未覆盖")
+          else:
+              rows[date] = []
+          wanted = {date: set(todo), others[0]: {cross}, others[1]:set()}
+          if all_days:
+              for d in others:
+                  wanted[d] = {p["id"] for p in rows[d]}
+          before = {d:json.dumps(v, sort_keys=True) for d,v in rows.items()}
+          if not rows[date]:
+              rows[date] = [dict(old.get(pid, {"id":pid})) for pid in todo]
+          pending = []
+          reused = 0
+          for d in [date] + others:
+              for p in rows[d]:
+                  pid = p["id"]
+                  if pid not in wanted[d] or good(p.get("AI")):
+                      continue
+                  if pid in cache:
+                      p["AI"] = cache[pid]
+                      reused += 1
+                  else:
+                      pending.append((d,p))
+          report(f"### 2026-12-29 补录核对\n\n清单 106 篇，29 日 105 篇，跨日 1 篇。复用日志 {reused} 篇。")
+          report("待生成 AI 摘要 " + str(len(pending)) + " 篇（含所选日期的修复），另有重试的可能。")
+          if not do_ai:
+              report("这是预览。未调用 arXiv 或模型，未写入仓库。要生成结果，请在 Run workflow 中勾选第一项。")
+              sys.exit(0)
+
+          if not old:
+              meta = fetch(todo)
+              for p in rows[date]:
+                  p.update(meta[p["id"]])
+              write(raw(date), [meta[pid] for pid in todo])
+
+          if pending:
+              for name in ("OPENAI_BASE_URL", "MODEL_NAME", "OPENAI_API_KEY"):
+                  check(os.environ.get(name, "").strip(), "缺少 " + name)
+              # Reuse this fork's prompts and validation. Keep a single worker and disable SDK retries.
+              os.chdir(root / "ai")
+              sys.path.insert(0, str(root / "ai"))
+              import enhance as ai
+              original = ai.recover_ai
+              def extra_formats(message):
+                  body = message.rsplit("</think>",1)[-1]
+                  if "<｜DSML｜" in body:
+                      matches = re.findall(r'<｜DSML｜parameter\s*name="([^"]+)"[^>]*>(.*?)</｜DSML｜parameter>', body, re.S)
+                      if matches and good(dict(matches)):
+                          return ai.validated_ai(dict(matches))
+                  return original(message.replace("<Structure>", "").replace("</Structure>", ""))
+              ai.recover_ai = extra_formats
+              llm = ai.ChatOpenAI(model=os.environ["MODEL_NAME"], max_retries=0, timeout=120).with_structured_output(
+                  ai.Structure, method="function_calling")
+              chain = ai.ChatPromptTemplate.from_messages([
+                  ai.SystemMessagePromptTemplate.from_template(ai.system),
+                  ai.HumanMessagePromptTemplate.from_template(template=ai.template)]) | llm
+              errors = []
+              last = 0.0
+              for i,(d,p) in enumerate(pending,1):
+                  print(f"{i}/{len(pending)} {p['id']}", flush=True)
+                  for attempt in range(3):
+                      time.sleep(max(0, last + 5 - time.monotonic()))
+                      last = time.monotonic()
+                      try:
+                          v = ai.process_single_item(chain, p.copy(), "Chinese")["AI"]
+                          if not good(v):
+                              raise ValueError("invalid summary")
+                          p["AI"] = v
+                          break
+                      except Exception as exc:
+                          status = getattr(exc,"status_code",None)
+                          print(f"模型调用异常 {type(exc).__name__} HTTP {status}", flush=True)
+                          if status in (400,401,402,403,404,422):
+                              raise RuntimeError("请核对模型配置、余额和权限。") from None
+                          if attempt < 2:
+                              if status == 429:
+                                  delay = 65 * (attempt+1)
+                                  retry = getattr(getattr(exc,"response",None),"headers",{}).get("Retry-After")
+                                  if retry:
+                                      if not retry.isdigit() or int(retry)>600:
+                                          raise RuntimeError("模型要求稍后再试。") from None
+                                      delay = max(delay,int(retry))
+                                  time.sleep(delay)
+                              continue
+                          errors.append(p["id"])
+                          if not isinstance(p.get("AI"),dict) or any(k not in p["AI"] for k in fields):
+                              p["AI"] = dict.fromkeys(fields,"Error")
+                          if status == 429:
+                              time.sleep(65)
+                  if i == 3 and len(errors) == 3:
+                      raise RuntimeError("前三篇全部失败，停止调用。")
+              os.chdir(root)
+              report("本次新生成 " + str(len(pending)-len(errors)) + " 篇。")
+              if errors:
+                  report("**仍有未成功的摘要，请在合并前检查** " + ", ".join(errors))
+          changed = []
+          for d in [date] + others:
+              if before[d] == json.dumps(rows[d],sort_keys=True):
+                  continue
+              check(all(all(k in p.get("AI", {}) for k in fields) for p in rows[d]), "缺少摘要字段")
+              write(enhanced(d),rows[d])
+              subprocess.run([sys.executable,"convert.py","--data","../data/"+enhanced(d).name],
+                             cwd=root/"to_md",check=True)
+              check((data/(d+".md")).stat().st_size>0, "Markdown 为空")
+              changed.append(d)
+          index = root / "assets/file-list.txt"
+          names = sorted(p.name for p in data.glob("*.jsonl"))
+          check(set(index.read_text().splitlines()) <= set(names), "旧索引有找不到的文件，已停止")
+          index.write_text("".join(n+"\n" for n in names),encoding="utf-8")
+          report("重新生成 " + (", ".join(changed) or "无变化"))
+          PYTHON
+      - name: Read embedded records 1 to 35
+        run: |
+          cat > "$RUNNER_TEMP/arxiv-input.jsonl" <<'JSONL'
+          {"id":"2612.45390","primary":"math.NT"}
+          {"id":"2612.45375","primary":"math.NT"}
+          {"id":"2612.45344","primary":"math.NT"}
+          {"id":"2612.45281","primary":"math.NT"}
+          {"id":"2612.45241","primary":"math.NT"}
+          {"id":"2612.45192","primary":"math.NT"}
+          {"id":"2612.45187","primary":"math.NT"}
+          {"id":"2612.45160","primary":"math.NT"}
+          {"id":"2612.45154","primary":"math.NT"}
+          {"id":"2612.45064","primary":"math.NT"}
+          {"id":"2612.44897","primary":"math.NT"}
+          {"id":"2612.44849","primary":"math.NT"}
+          {"id":"2612.44846","primary":"math.NT"}
+          {"id":"2612.44803","primary":"math.NT"}
+          {"id":"2612.44802","primary":"math.NT"}
+          {"id":"2612.44767","primary":"math.NT"}
+          {"id":"2612.44707","primary":"math.NT"}
+          {"id":"2612.44598","primary":"math.NT"}
+          {"id":"2612.44563","primary":"math.NT"}
+          {"id":"2612.44363","primary":"math.NT"}
+          {"id":"2612.44356","primary":"math.NT"}
+          {"id":"2612.44185","primary":"math.NT"}
+          {"id":"2612.44140","primary":"math.NT"}
+          {"id":"2612.44114","primary":"math.NT"}
+          {"id":"2612.44101","primary":"math.NT"}
+          {"id":"2612.44072","primary":"math.NT"}
+          {"id":"2612.44066","primary":"math.NT"}
+          {"id":"2612.44046","primary":"math.NT"}
+          {"id":"2612.44033","primary":"math.NT","AI":{"tldr":"研究广义k色Frobenius分拆函数cp_{k,β}(n)的Ramanujan型同余，对不整除6k的素数ℓ给出规范同余成立的完整分类。","motivation":"k色Frobenius分拆函数cf_k(n)已有Ramanujan型同余研究，本文将其推广到带参数β的cp_{k,β}(n)，系统刻画规范Ramanujan型同余出现的素数条件。","method":"对给定k，考察所有不整除6k的素数ℓ，判定规范（canonical）Ramanujan型同余是否对所有可容许β成立；当k为素数时，对每个固定β给出相同分类。","result":"确定并分类了所有使规范Ramanujan型同余对每个可容许β均成立的素数ℓ（ℓ∤6k）；k为素数时分类对每个固定β同样成立。","conclusion":"建立了cp_{k,β}(n)的Ramanujan型同余素数分类，把cf_k(n)的相关结果推广并细化到β层面。"}}
+          {"id":"2612.43980","primary":"math.NT","AI":{"tldr":"该文证明：对任意权2尖点新形式及任意tame特征，当p足够大时，按轨道平均的普通μ-不变量均值一致小于1；若系数与特征值生成的实子域在p上只有一个素理想，则所有普通μ-不变量为零（a_p=0时同样对Pollack型符号p-adicL-series成立）。对Q上椭圆曲线和指数为r的固定有限阿贝尔扩张F，足够大的p生成(Z/rZ)×/±1时Selmerμ不变量消失，超奇异情形两符号Selmer群μ=0，fineSelmer对偶有限生成，并改进Geng–Zhai的λ指数界。","motivation":"研究Greenbergμ-不变量消失猜想的一个轨道平均版本，把p-adicL-series的μ-不变量与Selmer群μ-不变量联系起来，并在字符与模形式层面统一处理，同时给出Q上椭圆曲线的算术应用。","method":"对固定权2尖点新形式g（任意nebentypus），在每个tame特征处，把普通系数位上的解析μ-不变量求和，按局部次数加权，再除以形式与特征的完整Galois轨道大小，对足够大的p得到一致小于1的均值；再利用实子域在p上的分裂条件推出逐个μ不变量为零；当a_p(g)=0时，对Pollack型两类符号p-adicL-series分别证明。算术端用Selmer群的μ-不变量与解析结果比较，处理超奇异情形的符号Selmer群与fineSelmer对偶。","result":"足够大的p上轨道平均μ-不变量一致有界且小于1；实子域在p上只有一个素理想时所有普通μ-不变量为零；a_p=0时符号p-adicL-series的界与消失判据分别成立；对Q上椭圆曲线和指数r的有限阿贝尔扩张F，足够大的p（生成(Z/rZ)×/±1）上F上cyclotomicSelmerμ-不变量全消失，超奇异素数处两类符号Selmer群μ=0，fineSelmer对偶有限生成；并改进Q上Selmerλ-不变量的Geng–Zhai指数界。","conclusion":"给出了Greenbergμ-消失预测的轨道平均形式，刻画了μ-不变量在p上分裂时的局部消失判据，并把解析μ-消失转化为椭圆曲线Selmer群上的算术结论，同时得到λ-不变量指数界的改进。"}}
+          {"id":"2612.43967","primary":"math.NT"}
+          {"id":"2612.43966","primary":"math.NT"}
+          {"id":"2612.43942","primary":"math.NT"}
+          {"id":"2612.43941","primary":"math.NT","AI":{"tldr":"本文在Lean4中形式化验证了RH下显式Mertens型素数倒数和下界，所需逐个定位的zeta零点数远少于直接形式化方案。","motivation":"Bordignon、Johnston与Starichkova的显式Mertens下界已存在，但将其在Lean中实用化验证需要逐个定位海量zeta零点，成本过高；本文旨在大幅减少所需零点数并给出可检查的证明。","method":"在Abel求和中保留高次素数幂的正贡献，将问题化为一侧估计；低端点附近采用后向平滑并界定非孤立零点贡献；更远处用带偏移的幂权重挑选单个相位，各给出相对绝对界的非负节省；五个区间分别使用约200万、约6.5万、256、4和0对共轭零点；最大的两个和用定点算术的四步快速傅里叶变换认证；并比较两种替代证明中检查零点与投影的成本。","result":"在Riemann假设下，对任何大于一万亿的实数截断，证明了严格小于该截断的素数倒数和的下界；所需定位的零点对数量远低于直接形式化，且五个区间中后两个仅需4对与0对零点。","conclusion":"显式Mertens下界的Lean4形式化、验证脚本与数值证书存档已公开，表明该类数论验证在实用规模上可行。"}}
+          {"id":"2612.43914","primary":"math.NT","AI":{"tldr":"研究模曲线实轨迹上随机模形式相异零点期望个数，给出积分公式、渐近主项及权36的高精度数值。","motivation":"确定固定权随机模形式在实轨迹（除尖点外）上相异零点的期望数目，并理解其随高度的渐近行为。","method":"在以实Fourier系数构成的Petersson正交Hecke特征基中取独立标准实Gaussian系数；分离被迫的椭圆零点后，将剩余计数化为协方差为PeterssonGram矩阵逆的多项式实根数；推导期望的积分公式并用有限Fourier系数上下夹逼；主项系数以Hecke特征值的加权方差表示。","result":"尖点形式空间维数≥2时，两条竖直测地线上高度Y以上的期望计数主项为O(e^{-2πY})量级，其e^{-4πY}系数之和为零；给出有限高度的显式界；权36时均值为1.89426429174，认证绝对误差小于10^{-11}。","conclusion":"随机模形式实零点期望可由PeterssonGram矩阵结构精确刻画，渐近主项由Hecke特征值加权方差控制，数值可达高精度认证。"}}
+          JSONL
+      - name: Read embedded records 36 to 70
+        run: |
+          cat >> "$RUNNER_TEMP/arxiv-input.jsonl" <<'JSONL'
+          {"id":"2612.43817","primary":"math.NT"}
+          {"id":"2612.43747","primary":"math.NT","AI":{"tldr":"对任意素数p，证明存在无穷多实二次域F使p整除tame核K_2(O_F)的阶；p≥7时域为Q(√(1+4a^p))，借助曲线y^2+y=x^p的Jacobian的λ^2-挠与Keune的K_2(O_F)/p描述完成，并给出计数下界：判别式≤X的个数为≫X^{2/(p+1)}/(logX)^2（p≥7）、≫X^{1/2}（p=5），p=3时下密度≥1/8、上密度≤9/16。","motivation":"研究实二次域的tame核K_2(O_F)能否被给定素数p整除，并刻画此类域的数量与密度。","method":"p≥7时取形如Q(√(1+4a^p))（a取适当剩余类）的域，利用曲线y^2+y=x^p的Jacobian的λ^2-挠（λ=1-ζ_p）与Keune对K_2(O_F)/p的描述建立可除性，并进行计数估计。","result":"对每个素数p均有无穷多实二次域F满足p|#K_2(O_F)。判别式≤X的个数：p≥7时≫X^{2/(p+1)}/(logX)^2；p=5时≫X^{1/2}；p=3时下密度≥1/8、上密度≤9/16。","conclusion":"tame核对实二次域的可除现象对每个素数p都普遍存在，并给出定量下界与p=3时的密度区间。"}}
+          {"id":"2612.43720","primary":"math.NT"}
+          {"id":"2612.43690","primary":"math.NT","AI":{"tldr":"分类了二项式系数序列binom(Cn,Dn)对素数p=3,5的p-solvable性，并刻画了广义二项式系数binom(an+c,bn+d)模p的退化消失条件。","motivation":"Moshe已分类p>5情形，p=3,5留作公开问题；同时需要理解算术级数型二项式系数模p的零分布与退化消失现象。","method":"对p=3,5利用p-adic赋值与p-进数位（Kummer/Lucas型）分析二项式系数的模p取值分布；对一般情形在p为模a原根假设下，用p-进展开与组合恒等式推导binom(an+c,bn+d)≡0modp的条件。","result":"对p∈{3,5}，(A_n(C,D))是p-solvable当且仅当ν_p(C)≤ν_p(D)且(C,D)≠(4m,2m)；结合已知cases给出所有素数的完整分类。对p为模a原根，binom(an+c,bn+d)在每个properindex上模p消失当且仅当ad=b(c+1),p|a-b或a(d+1)=b(c+1),p|b；否则每个剩余类无穷次出现。另给出非原根情形的额外消失族与p∤a时最终消失的有限检验。","conclusion":"完成了binom(Cn,Dn)对全体素数的p-solvability分类，系统刻画了算术级数型二项式系数模p的退化消失与遍历性，并给出有限可判定判据。"}}
+          {"id":"2612.43619","primary":"math.NT","AI":{"tldr":"证明了signature为(1,1)的所有三次域及其中任意秩3整格（含序）上，复sin^2算法的贪心轨道最终投射周期，并给出Karpenkov论文中所需不等式在sin^2α<1/6084情形下的纯手写证明。","motivation":"将sin^2算法扩展到非全实三次向量的问题上，Karpenkov借助复嵌入研究三次域情形，但其周期性证明依赖一个计算机辅助验证的不等式。本文希望在signature(1,1)的三次域上给出完全人工书写、无需计算机辅助的周期性证明，并补全该不等式的证明。","method":"把复sin^2算法视为作用在实向量及其复伴随向量（由三次域的复嵌入给出）上的动力学；对signature(1,1)的三次域K及其中任意秩3整格（含序），追踪每个容许排序基的贪心轨道，分析步标签与排序置换；利用sin^2α=1/m^2（m为共形模）的对应关系联系Karpenkov的非全实三次向量算法，并在第6节对sin^2α<1/6084给出该不等式的纯书写证明。","result":"对signature(1,1)的所有三次域和所有秩3整格（含序），每个容许排序基的贪心轨道最终投射周期，步标签与排序置换也最终周期；等价地，对坐标为正、Q-线性无关且比值落在该域中的每个实向量成立。第6节在不使用计算机辅助的情况下证明了sin^2α<1/6084时所需的不等式（原文为400/10201）。","conclusion":"证明为纯书写、未机械化，不涉及全实三次域，也未给出与域无关的周期或高度上界；结果补齐了非全实三次向量sin^2算法的周期性论证。"}}
+          {"id":"2612.43615","primary":"math.NT"}
+          {"id":"2612.43507","primary":"math.NT","AI":{"tldr":"对Erdős–Selfridge曲线C_{k,3}，在2≤k≤200且3∤k时，除y=0的平凡有理点外不存在其他有理点。","motivation":"研究Erdős–Selfridge曲线的有理点，检验其是否仅有平凡（y=0）有理点，并把已知结果推广到k≤200；其中三次曲线、3∤k是关键情形。","method":"针对C_{k,3}:y^3=∏_{i=1}^k(x+i)，对满足2≤k≤200且3∤k的所有k逐一验证，即计算这些曲线上的有理点。","result":"证明了当2≤k≤200、3∤k时，C_{k,3}无非平凡有理点。","conclusion":"该结果支持Erdős–Selfridge关于这类乘积方程有理点方面的猜想，并扩大了三次情形已验证的k范围。"}}
+          {"id":"2612.43500","primary":"math.NT","AI":{"tldr":"该论文证明了归一化Kloosterman和K(n)=S(1,1;n)/√n在由三个不同素数相乘得到的整数上，其加权求和远小于加权绝对值之和，并由此说明K(n)在该稀疏素数乘积序列上会无限次变号。","motivation":"研究归一化Kloosterman和K(n)=S(1,1;n)/√n在三个不同素数乘积构成的整数上的符号变化问题；这类整数集合非常稀疏，此前缺乏相应的变号结论。","method":"构造非负权重w_X(n)，支持在整数n∈(X,2X]上；这些n是三个不同素数的乘积。并证明：当X→∞时，加权求和Σ_nw_X(n)K(n)等于o(Σ_nw_X(n)|K(n)|)，也就是加权和相对于加权绝对值和为小量，从而说明加权相位发生显著抵消。","result":"得到Σ_nw_X(n)K(n)=o(Σ_nw_X(n)|K(n)|)，说明K(n)在三个不同素数乘积上的加权取值不能保持同号，相位发生显著抵消。","conclusion":"因此K(n)=S(1,1;n)/√n在n遍历三个不同素数乘积时无限次改变符号，即在非常稀疏的整数子集上，Kloosterman和的符号也不能保持固定。"}}
+          {"id":"2612.43449","primary":"math.NT","AI":{"tldr":"证明了在Conjecture(E)与Brauer群有限性假设下，X的对称幂及Weil限制的Conjecture(E)成立","motivation":"研究数域上光滑射影几何整variety的Brauer–Manin型猜想(E)在对称幂与Weil限制等运算下的传递性。","method":"假设对所有有限扩张L/k，X_L满足Conjecture(E)且Br(X_L)/Br_0(X_L)有限，通过Brauer群在对称幂与Weil限制下的结构与下降论证进行证明。","result":"对X的任意对称幂的任意光滑射影几何整模型，在k的任意有限扩张上Conjecture(E)成立；对X到任意子域k_0⊆k的Weil限制，在k_0的任意有限扩张上Conjecture(E)也成立。","conclusion":"Conjecture(E)在对称幂与Weil限制运算下保持成立，扩展了该类算术几何猜想的适用范围。"}}
+          {"id":"2612.43435","primary":"math.NT"}
+          {"id":"2612.43397","primary":"math.NT"}
+          {"id":"2612.43382","primary":"math.NT","AI":{"tldr":"本文研究判别子序列，证明若干非合数序列与正整数k次幂序列均为判别子序列。","motivation":"判别子概念由Arnold、Benkoski、McCabe于1985年提出，此后多个序列的判别子被研究，但哪些序列本身可作为判别子这一分类问题尚待探索。","method":"基于判别子定义（最小模数使前n+1项模m互异）进行初等数论构造与分析，考察非合数序列和k次幂序列的模互异性。","result":"证明某些非合数序列以及任意正整数k的k次幂序列都是判别子序列。","conclusion":"扩充了判别子序列的已知类别，加深了对判别子序列结构的理解。"}}
+          {"id":"2612.43359","primary":"math.NT"}
+          {"id":"2612.43346","primary":"math.NT","AI":{"tldr":"证明了模曲面上CM点的Michel–Venkatesh混合猜想，并推广到任意导子的虚二次序以及定/不定四元数商情形，给出了比较测度的显式刻画。","motivation":"Michel–Venkatesh的混合猜想预测：当一个理想类s的最小范数趋于无穷时，随机选取的CM点与其沿s的平移应联合等分布。先前结果多限于基本判别式或固定数域，作者希望覆盖任意导子、可变数域以及四元数商的一般情形。","method":"在若干分裂素数处平均同时平移，并借助带符号Hecke估计处理一个阶数递增的矩族，从而选出合适的素数；为从Haar测度过渡到CM点包，计算一个正定二元格到配备缩放约化范数的四元数代数中格的成对嵌入数目；对四元数商则用两个约化范数类的联合分布对乘积测度加权取混合。","result":"建立了模曲面上一般导子虚二次序的CM点混合定理：当代表可逆理想类s的整理想最小范数趋于无穷时，均匀选取的CM点与其s-平移按双曲概率测度的乘积等分布，且数域与导子可同时变化；对定与不定四元数商，比较测度为以约化范数类联合分布为权重的乘积测度混合。","conclusion":"混合猜想对任意导子CM点成立并延伸至四元数商；所发展的同时平移平均、带符号Hecke估计与二元格嵌入计数相结合的框架，可为更一般的等分布与算术统计问题提供工具。"}}
+          {"id":"2612.43343","primary":"math.NT"}
+          {"id":"2612.43243","primary":"math.NT"}
+          {"id":"2612.43192","primary":"math.NT","AI":{"tldr":"本文研究整数多项式轨道与Pythagorean三元组的关系，并刻画相关计数上界、极值情形及与同余数问题的联系。","motivation":"探讨整数轨道中连续三项绝对值何时构成直角三角形，并刻画其出现次数与极值结构。","method":"对保同余映射f和整数a分析|f^n(a)|,|f^{n+1}(a)|,|f^{n+2}(a)|；用Pell方程刻画仿射整数系数映射的上界；用整数多项式构造任意多次出现；对奇素数p研究面积等于p倍平方的直角三角形。","result":"保同余映射中最多两个n使连续三项绝对值构成直角三角形，两次出现相隔八步且两三角形全等、边比3:4:5；整系数仿射映射最多四个起始值产生直角三角形，并以Pell方程刻画达到上界；整数多项式可任选起始值与任意正次数，即使严格递增且三角形不相似；面积等于p倍平方的直角三角形出现在轨道中当且仅当p=5或29，且相似类唯一。","conclusion":"给出了连续三项构成直角三角形的出现次数精确上界与极值分类，并揭示与经典同余数问题的特殊联系。"}}
+          {"id":"2612.43183","primary":"math.NT","AI":{"tldr":"本文研究GL(3)与GL(2)、GL(1)中心L值的六次混合矩，得到带幂次节省误差项的渐近公式，并证明同一族中三者中心L值的同时非零。","motivation":"此前关于该问题的非尖点变体工作受例外特征值阻碍，作者希望在π、f均为尖点形式的情形下克服这一困难，并由此推出GL(3)、GL(2)、GL(1)中心L值的同时非零。","method":"对含小素因子的模q与偶本原特征平均，使用Kuznetsov公式结合谱大筛，并采用Dasgupta–Leung–Young关于含Kloosterman和的二元和估计来处理例外特征值带来的困难。","result":"得到∑_{q∈Q}∑^♭_{χmodq}L(1/2,π×χ)̅{L(1/2,f×χ)L(1/2,χ)}的带幂次节省误差项的渐近公式，并作为应用证明GL(3)、GL(2)、GL(1)中心L值的同时非零。","conclusion":"Dasgupta–Leung–Young的二元和估计使作者绕过了例外特征值障碍，从而在该模族中成功建立六次混合矩渐近公式与三重同时非零结果。"}}
+          {"id":"2612.43160","primary":"math.NT"}
+          {"id":"2612.43151","primary":"math.NT","AI":{"tldr":"本文应用Moroz定理，建立了涉及HeckeL-函数系数的L-函数求和系数至x的增长估计，并给出非亏格特征HeckeL-函数系数平方和至x的类似结果，随后应用于实二次域相关的分拆函数。","motivation":"希望获得涉及HeckeL-函数系数的L-函数的求和系数增长估计，并把此类估计用于实二次域相关的分拆函数。","method":"应用Moroz的一个定理，证明涉及HeckeL-函数系数的L-函数求和系数至x的增长；对非亏格特征的HeckeL-函数系数平方和至x给出类似结果。","result":"得到两类求和系数的增长界（一般情形与平方系数情形），并将其应用于实二次域相关的分拆函数。","conclusion":"Moroz定理可有效给出此类L-函数求和系数的增长估计，且该框架适用于实二次域分拆函数的研究。"}}
+          {"id":"2612.43090","primary":"math.NT"}
+          {"id":"2612.43070","primary":"math.NT"}
+          {"id":"2612.42998","primary":"math.NT","AI":{"tldr":"证明了次数d≥2的不可约整系数多项式F(n)的最大素因子在正密度整数集上超过n^{1+ε_d}。","motivation":"研究多项式取值的最大素因子下界问题，争取在正比例整数集上得到相对n的幂次1+ε_d增益。","method":"对次数为d的不可约多项式F∈Z[x]，结合筛法与素因子分布估计，构造仅依赖d的常数ε_d、c_d并建立P^+(F(n))的下界。","result":"存在仅依赖d的正常数ε_d、c_d，使得对所有充分大的X，(X,2X]中至少有c_dX个整数n满足P^+(F(n))>n^{1+ε_d}。","conclusion":"对任意d≥2的不可约多项式，F(n)的最大素因子在正密度n上可超过n^{1+ε_d}，给出正比例定量下界。"}}
+          {"id":"2612.42963","primary":"math.NT","AI":{"tldr":"本文证明：任何卢卡斯数都不能表示成另一个卢卡斯数L_m≥3的三个不同幂次之和（最小指数至少为2）。","motivation":"卢卡斯数的幂和表示是丢番图方程中的经典问题，已有对斐波那契数的类似结果；本文旨在把该结论推广到卢卡斯数，并在指数互异、最小指数≥2的限制下加以解决。","method":"设L_m≥3，考察方程L_n=L_m^{a_1}+L_m^{a_2}+L_m^{a_3}，其中a_1<a_2<a_3且a_1≥2；结合卢卡斯数递推性质、模算术与同余分析，以及指数增长的下界估计，逐一排除可能解。","result":"证明上述方程不存在正整数解，即卢卡斯数不能写成另一卢卡斯数L_m≥3的三个不同幂次之和。","conclusion":"完善了卢卡斯数幂和表示问题的结果，与斐波那契数情形的同类结论相呼应。"}}
+          {"id":"2612.42891","primary":"math.NT"}
+          {"id":"2612.42887","primary":"math.NT"}
+          {"id":"2612.42827","primary":"math.NT","AI":{"tldr":"本文以简短综述的形式，梳理了Jean-PierreKahane在Beurling广义素数理论方面的贡献。","motivation":"Beurling广义素数理论把经典素数问题抽象为一般化的素数系统，是解析数论中的重要方向；Kahane在该领域有多项重要工作，需要有文献对其贡献进行系统回顾。","method":"采用综述性梳理的方式，围绕Beurling广义素数系统中的相关问题，归纳和评述Kahane的研究结果与方法。","result":"对Kahane在广义素数理论中的主要成果进行了总结与呈现。","conclusion":"Kahane的贡献推动了Beurling广义素数理论的发展，本文为其相关工作的概述性介绍。"}}
+          {"id":"2612.42464","primary":"math.NT"}
+          {"id":"2612.42241","primary":"math.NT"}
+          {"id":"2612.42214","primary":"math.NT"}
+          {"id":"2612.42188","primary":"math.NT"}
+          {"id":"2612.42159","primary":"math.NT"}
+          {"id":"2612.42146","primary":"math.NT"}
+          {"id":"2612.42136","primary":"math.NT"}
+          {"id":"2612.42021","primary":"math.NT"}
+          JSONL
+      - name: Read embedded records 71 to 105
+        run: |
+          cat >> "$RUNNER_TEMP/arxiv-input.jsonl" <<'JSONL'
+          {"id":"2612.42003","primary":"math.NT"}
+          {"id":"2612.41980","primary":"math.NT"}
+          {"id":"2612.41907","primary":"math.NT","AI":{"tldr":"研究临界线部分和路径$T^{-1/2}\\sum_{n\\leuT}n^{it}$的概率极限：与t无关的时间重参数化不产生紧极限，依赖t的时间变换则给出Fresnel弧连续拼接的极限过程，并给出定量收敛速率与2-变差渐近。","motivation":"刻画$t\\in[T,2T]$上$n^{it}$部分和的多边形路径作为随机过程的极限形状，特别是判定能否用与$t$无关的递增同胚做时间重参数化得到紧致极限，并精确计算2-变差（临界幂）的对数增长常数。","method":"取$t$在$[T,2T]$均匀分布，考察路径$u\\mapstoT^{-1/2}\\sum_{n\\leuT}n^{it}$。先证明对任意与$t$无关的递增同胚$\\rho_T$，复合路径在一致拓扑下无紧子列；进而构造依赖$t$的时间变换，得到由Fresnel弧拼接、系数为随机完全乘性函数的连续极限。以$r$-变差范数下的二次Wasserstein距离量化收敛，并分析最大模分布函数与2-变差。","result":"依赖$t$的时间变换下极限为拼接Fresnel弧的连续过程，系数随机完全乘性；对每个$r>2$，$r$-变差范数下二次Wasserstein距离为$O_r((\\logT\\log\\logT)^{-1/2})$，最大模分布函数也有一致同阶速率；每条极限弧的2-变差为无穷。有限路径平方2-变差与$(c_*t/(24T))\\logT$之差在$L^1$中有界（$c_*=\\max_{z>0}4\\sin^2(z/2)/z$），均方变差为$(c_*/16)\\logT+O(1)$；原始时间尺度下依每个固定$L^p$（$1\\lep<\\infty$）收敛于càdlàg过程，并与有限个固定时刻取值联合收敛；参数化图保留每次跳跃的穿越顺序并满足同样的$r$-变差Wasserstein界。","conclusion":"不存在与$t$无关的时间重参数化能产生一致拓扑下的紧极限；必须使用依赖$t$的变换，方得Fresnel弧拼接的连续极限。在原始时间尺度上路径收敛为càdlàg过程（各$L^p$中），但极限弧具无穷2-变差，体现临界对数变差结构；参数化图保留跳跃穿越顺序并保持同阶最优Wasserstein速率。"}}
+          {"id":"2612.41865","primary":"math.NT"}
+          {"id":"2612.41649","primary":"math.NT"}
+          {"id":"2612.41633","primary":"math.NT"}
+          {"id":"2612.41619","primary":"math.NT","AI":{"tldr":"研究四次降幂系数为a,a+d,a+2d,a+3d的三次多项式可约性计数M(d)，给出酉除数表达与和函数渐近公式，确定M(d)≥4的最小d=235855985，并研究间隙推广M_B(d)。","motivation":"刻画这类等差数列系数三次多项式的可约性事件，理解计数函数M(d)的结构、增长与可能取值，并考察系数间隙改变时的推广行为。","method":"将M(d)写成酉除数的计数并求和得渐近公式；用穷举枚举验证最小反例；用椭圆曲线构造无穷多满足M(d)≥3的奇d；用Faltings定理处理固定比值情形；对M_B(d)进行无界性等价分析并枚举验证M_163(1)=6。","result":"得到M(d)的酉除数表达与和函数渐近公式；证明235855985是使M(d)≥4的最小d，并给出M(d)=5的实例；椭圆曲线产生无穷多奇d满足M(d)≥3；固定B时M_B关于d无界等价于M无界；M_163(1)=6且163是最小使M_B(1)≥6的B。","conclusion":"四个及以上可容许除数的固定比值情形仅有有限多个d（Faltings定理）；而M(d)≥6是否存在某个d仍然开放。"}}
+          {"id":"2612.41610","primary":"math.NT","AI":{"tldr":"本文刻画了小于最小Pisot数ρ的Salem数在一致驯服意义下的族，证明驯服性等价于极小多项式圆分倍式的系数长度有界及极小迹多项式严格整插值的首项系数有界，并给出按项数或系数长度界的完整分类描述。","motivation":"T.A.Salem意义下的驯服性要求存在非负整数上的整数序列Aα^j+μ̂(j)，A为非零实数，且|A|与圆测度μ的总变差一致有界。作者希望统一刻画满足1<α<ρ的Salem数驯服族，并理解其代数与解析结构。","method":"利用极小多项式的圆分倍式系数长度、极小迹多项式严格整插值的首项系数来等价刻画驯服性；引入带任意多辅助圆分迹因子的有界总变差符号留数；引入共同乘子(1−z^L)^a；并用按有序群指标化的Hankel行列式完成证明。","result":"驯服性与圆分倍式系数长度有界、严格整插值首项系数有界三者等价；对固定项数或系数长度界，整类除有限例外外是有限个族之并，这些族由二元多项式在(z,z^n)处对充分大n特化得到；圆分修正、最小支撑大小与最小系数长度最终周期；每族上次数为−log_α|α^3−α−1|的有理倍数加周期偏移与趋零误差。","conclusion":"每个驯服族存在统一共同乘子(1−z^L)^a，且ρ−α至少按次数指数衰减；由此给出驯服族的有限族分类、最终周期性与次数的渐近刻画。"}}
+          {"id":"2612.41592","primary":"math.NT","AI":{"tldr":"本文提出刚内扭表示的增强局部Langlands对应猜想，并在该假设下证明Hermite对偶对应于用紧实实形式相关的反线性对合来扭曲增强L-参数；同时证明了刚内扭表示的Langlands分类。","motivation":"局部Langlands对应是p进群表示与L-参数之间的猜想关系，但带内扭的表示及其Hermite对偶在L-参数层面的刻画尚未明确，本文旨在填补这一空白。","method":"提出刚内扭表示的增强局部Langlands对应猜想；在假设该猜想成立的前提下，推导Hermite对偶与L-群上由紧实实形式确定的反线性对合之间的对应关系；并证明刚内扭表示的Langlands分类。","result":"建立了增强局部Langlands对应的猜想表述，证明了Hermite对偶等价于用紧实形式对应的反线性对合扭曲增强L-参数，并得到刚内扭表示的Langlands分类。","conclusion":"该框架将Hermite对偶转化为L-参数上的显式对合作用，为刚内扭表示的Langlands型分类提供了工具与理论基础。"}}
+          {"id":"2612.41574","primary":"math.NT"}
+          {"id":"2612.44807","primary":"math.RT","AI":{"tldr":"验证单群G2(q)（q≥5）在所有整除其阶的素数下满足归纳块级Navarro–Alperin权重条件。","motivation":"近期文献[7]给出了一个判定准则，作者希望据此检验该归纳块级Navarro–Alperin权重条件，并把单群G2(q)作为一个完整的验证对象。","method":"使用[7]中的判定准则，对G2(q)（q≥5）逐一考察整除其阶的所有素数，检验归纳块级Navarro–Alperin权重条件。","result":"对G2(q)（q≥5）及所有整除其阶的素数，该归纳块级Navarro–Alperin权重条件均成立。","conclusion":"G2(q)（q≥5）是该归纳块级Navarro–Alperin权重条件的又一单群情形验证，为[7]的相关框架与猜想提供支持。"}}
+          {"id":"2612.44785","primary":"math.RT","AI":{"tldr":"该文为带分次三角分解和极大分次交换Cartan分量的Liecolour代数构建了BGG范畴O的分次类比，证明其为以colourVerma模为标准对象的最高权范畴，并通过与去colour化代数的等变BGG范畴建立colour对应（可由显式Drinfeldtwist对称幺半细化），进行限制对偶分析、有限维单模分类、特征标与维数公式、Weyl群链环与块分解；对Scheunert的Z_3^2-分次单Liecolour代数给出显式分类与子模格（含P^1族），并联系商栈、Ehrhart拟多项式及D_4箭图表示的子表示格。","motivation":"受Liecolour代数在更高分次超对称、可积模型、广义量子统计和非交换几何中的应用推动，作者希望为具有分次三角分解和极大分次交换Cartan分量的Liecolour代数建立一种内在的、分次版的Bernstein–Gelfand–Gelfand范畴O理论。","method":"定义由分次Cartan模（可能多维的colourVerma模诱导数据，由不变Cartan包络子代数在分次特征群作用下的仿射概形参数化）诱导的内蕴colour范畴O；通过colour对应与半单去colour化代数的等变BGG范畴相联系，并用显式Drinfeldtwist实现对称幺半细化；进而分析限制对偶、分类有限维单分次模、导出特征标与维数公式、建立扩张Weyl群链环、在Cartan–Weyl范式下确定完整块分解。","result":"证明该colour范畴O是最高权范畴（以colourVerma模为标准对象），得到标准–余标准正交性、投射模的标准滤过及BGG互反律；对Scheunert的Z_3^2-分次单Liecolour代数（去colour化为sl_2^{⊕3}）分类有限维单分次模，求出colourVerma子模格（包括P^1族子模），并证明在限制对偶下BGG互反律保持无扭曲；同时给出链接商栈（其稳定子分层决定Cartan模的维数和重数）、轨道多面体的Ehrhart拟多项式和orbifoldEuler示性数、以及最高根D_4箭图表示的子表示格的联系。","conclusion":"该工作建立了内蕴的Liecolour代数BGG范畴O理论，将其与去colour化等变BGG范畴、限制对偶和块分解结构统一起来，并以Z_3^2-分次单Liecolour代数验证了理论的丰富性，还揭示了它与商栈几何、组合Ehrhart理论及D_4箭图表示的交叉联系。"}}
+          {"id":"2612.44774","primary":"math.RT"}
+          {"id":"2612.44659","primary":"math.RT"}
+          {"id":"2612.44612","primary":"math.RT"}
+          {"id":"2612.44557","primary":"math.RT"}
+          {"id":"2612.44420","primary":"math.RT"}
+          {"id":"2612.44116","primary":"math.RT"}
+          {"id":"2612.44067","primary":"math.RT"}
+          {"id":"2612.44064","primary":"math.RT"}
+          {"id":"2612.43925","primary":"math.RT","AI":{"tldr":"本文为周性李超代数的有限维单模给出了Gruson-Serganova型特征标公式：其超特征标是约化带状铺砌标号的薄Euler特征标的有限带符号和，由此推出普通特征标、维数与超维数公式。","motivation":"经典Gruson-Serganova公式刻画了广义Cartan型（如gl(m|n)）有限维单模的特征标，但周性（periplectic）李超代数的有限维单模仍缺乏类似的显式组合公式。","method":"以超特征标为框架，用约化带状铺砌（reducedribbontilings）作为组合指标，将单模超特征标写成薄Euler特征标（thinEulercharacters）的有限带符号和，再由此推导普通特征标、维数与超维数。","result":"得到周性李超代数有限维单模的Gruson-Serganova型超特征标公式（thinEulercharacters的有限带符号和，由reducedribbontilings标号），以及随之而来的普通特征标、维数与超维数公式。","conclusion":"该结果为周性李超代数的有限维表示提供了组合显式的特征标与维数工具，与gl(m|n)情形的Gruson-Serganova公式形成类比。"}}
+          {"id":"2612.43812","primary":"math.RT"}
+          {"id":"2612.43518","primary":"math.RT","AI":{"tldr":"论文证明：对于A型带框线性quiver的量子化K-理论库仑分支代数，当0<q<1且flavor参数一般且酉时，球面扭曲迹可给出正定Hermitian配对，并将Hilbert空间完备化实现为紧极大环面上若干L^2空间的Weyl不变部分，真空向量在其中循环。","motivation":"希望为量子化K-理论库仑分支代数提供自然的正定内积与Hilbert空间实现，从而赋予该代数具体且可控的谱/表示论解释，并刻画真空向量的循环性。","method":"引入球面扭曲迹（sphericaltwistedtrace），在0<q<1、flavor参数为一般且酉（genericandunitary）的条件下证明其诱导的配对正定；进而把对应的Hilbert空间完备化识别为若干紧极大环面上L^2空间的直和的Weyl不变子空间，并对每个cocharacter给出显式测度。","result":"得到正定Hermitian配对；Hilbert空间完备化等同于Weyl不变部分的直和⊕L^2(紧极大环面,显式测度)，且真空向量在该表示下是循环向量。","conclusion":"为A型带框线性quiver的量子化库仑分支代数建立了一个正定的Hilbert空间模型，测度按cocharacter显式给出，并由真空向量的循环性给出表示论结构。"}}
+          {"id":"2612.43358","primary":"math.RT","AI":{"tldr":"本文比较A型模有限W-代数的自然p-中心判别式与全中心修正判别式理想，并以迹塔、Poisson素数、矩阵子式和babyVerma重数给出系统计算。","motivation":"厘清自然p-中心判别式与全中心修正判别式理想之间的关系，并解释Kac–Weisfeiler整除因子和简单模对约化迹的贡献。","method":"利用任意特征下的迹塔计算特征多项式判别式；分析Poisson核与余维三Poisson素数；对次正则情形做有限平展基变换，对一般金字塔用单一矩阵的子式表示修正判别式理想；用模p的babyVerma重数计算简单迹系数，并在完备中心上比较迹子式。","result":"自然p-中心判别式是特征多项式判别式的幂；非正则幂零元的上层全中心理想之根是非零素域差（模符号）所指标余维三Poisson素数的交；Kac–Weisfeiler因子是Poisson核余长的平方根；所有修正判别式理想可表为单一矩阵的子式，特化秩对应中心纤维上的自由直和项；分离双特征值情形得到主分解，次正则完备模型中伴随素数由循环距离确定。","conclusion":"建立A型模有限W-代数判别式的统一框架，将判别式理想、Poisson几何、Kac–Weisfeiler因子与简单模迹贡献相互联系，并给出非正则、次正则及一般金字塔情形的具体计算。"}}
+          {"id":"2612.43302","primary":"math.RT","AI":{"tldr":"给出osp(m|2n)整最高权不可约模的Weyl型特征标公式，以固定极大各向同性集与标记有根森林刻画系数与支撑，项数恰为2^{k-s-b_*}；并用Gruson–Serganova展开、加权线性扩张计数与序多面体体积推导，同时把维数计算化归为至多2^{2k-s-b_*-1}个k阶Hankel行列式，构造无穷多非tame模。","motivation":"classicalWeyl特征标公式不适用于osp(m|2n)的整最高权模，需借助Gruson–Serganova展开确定候选交错式的精确组合与符号系数；同时需要控制维数计算中行列式的规模，并刻画非tame模这类极端情形。","method":"从Gruson–Serganova展开出发，用加权线性扩张计数与序多面体体积求值推出公式；以标记有根森林编码系数与精确支撑；用带符号极化把维数计算降为每个交错式至多2^{k-1}个k阶Hankel行列式；对k≥2构造无穷多非tame模，使特征标由单个交错式给出、维数由Euler多项式的单个Hankel行列式给出。","result":"k个（k为atypicality）与所有移位指数正交的根构成极大基数集；若尾部含s个交叉、需标记b_*个森林根，则恰出现2^{k-s-b_*}项；全部2^{k-s}个候选交错式线性无关；行列式总数至多2^{2k-s-b_*-1}；对每个k≥2存在无穷多非tame模，且维数公式确定相应Hankel行列式的符号并给出整数归一化。","conclusion":"osp(m|2n)整最高权不可约模具有由极大各向同性集与标记有根森林显式刻画的Weyl型特征标公式，其支撑与项数被精确确定，维数可通过带符号极化有效计算；该框架涵盖k≥2时无穷多非tame模，说明tame性并非该特征标公式成立的必要条件。"}}
+          {"id":"2612.43284","primary":"math.RT"}
+          {"id":"2612.43197","primary":"math.RT","AI":{"tldr":"该文完全分类了Taft代数Drinfeld双$D(H_n(q))$、小量子群$\\overline{U}_q(\\mathfrak{sl}_2)$与小拟量子群$\\widetilde{U}_q$的Green环的表示理想，并显式计算出相应的gamma不变量，进而刻画其成为半环同态的条件与限制映射下的实现。","motivation":"Green环（表示环的Grothendieck环）的表示理想与gamma不变量是理解有限维Hopf代数表示范畴结构的关键工具，但对$D(H_n(q))$、$\\overline{U}_q$、$\\widetilde{U}_q$等非半单情形尚缺乏系统的分类与显式计算。","method":"先对$D(H_n(q))$（$q$为$n$次本原单位根）的string模块与band模块（$M_t(l,r,\\lambdac_l)$）进行组合刻画，证明每个表示理想$I_{\\mathfrak{x}}$由子集$\\Theta\\subseteq\\overline{\\mathbf{k}}$与一族上确界$\\mathbf{s}=(s_\\lambda)$唯一决定；再借助$d_l=\\sin(l\\pi/n)/\\sin(\\pi/n)$计算gamma不变量；最后通过限制到Taft子代数的映射$\\rho\\colonr(D(H_n(q)))\\tor(H_n(q))$的限制定理给出实现。","result":"$\\gamma_{\\mathfrak{x}}(\\Omega^aV(l,r))=d_l$对所有string模块（含单模块）成立，与syzygy次数及理想选取无关；$\\gamma_{\\mathfrak{x}}(M_t(l,r,\\eta))=2d_l$对所有$I_{\\mathfrak{x}}$之外的band类成立。$\\gamma_{\\mathfrak{x}}$为无单位半环同态当且仅当至多有一个正规化参数在$I_{\\mathfrak{x}}$中具有有限多个band类。此外存在唯一表示理想$I_u$使$\\gamma_u=\\gamma_{\\max}^{\\circ}\\circ\\rho$在$r(D(H_n(q)))$的非负锥上成立；$\\overline{U}_q$与$\\widetilde{U}_q$有类似结论。","conclusion":"论文给出了这三类Hopf代数Green环表示理想的完整分类及gamma不变量的显式公式，并揭示了gamma不变量与限制映射之间的结构关系，为后续研究非半单Hopf代数的表示环不变提供了统一框架。"}}
+          {"id":"2612.43146","primary":"math.RT"}
+          {"id":"2612.42951","primary":"math.RT"}
+          {"id":"2612.42884","primary":"math.RT"}
+          {"id":"2612.42398","primary":"math.RT"}
+          {"id":"2612.42225","primary":"math.RT","AI":{"tldr":"本文在有限维代数A的m-扩展模范畴m-modA中引入稳定性数据与m-极大绿色序列，证明正扭类偏序集中覆盖段的函子有限性及唯一砖块性质，并建立有限m-极大绿色序列、砖块反向Hom^{≤0}-正交序列与最细稳定性数据之间的双射。","motivation":"将经典稳定性条件（稳定性数据）理论与m-极大绿色序列理论推广到m-扩展模范畴m-modA，并厘清其与扭类偏序集、砖块及代数组合结构之间的对应关系。","method":"在m-modA中定义稳定性数据与m-极大绿色序列；研究正扭类偏序集中的覆盖关系，证明若一端函子有限则两端皆函子有限，且区间中心含唯一（同构意义下）砖块；并利用这些砖块构造序列之间的双射，进而讨论无限情形。","result":"这些砖块给出有限m-极大绿色序列、有限完备反向Hom^{≤0}-正交砖块序列与仅含有限个相位的最细稳定性数据三者间的双射；无限情形下刻画了m-极大绿色序列可由最细稳定性数据诱导的条件。","conclusion":"当m≥2时，作者构造出反例表明该诱导性质在无限情形可能失效，说明有限与无限情形的对应存在本质差异。"}}
+          {"id":"2612.42220","primary":"math.RT"}
+          {"id":"2612.42085","primary":"math.RT","AI":{"tldr":"研究有限域上光滑连通球簇上Deligne–Lusztig特征（加性–乘性混合扭曲）的周期，给出其为移位余切纤维积上环面平均的带符号和，并由扭曲小Weyl群刻画，与特征零一致。","motivation":"将特征零中球簇上Deligne–Lusztig特征周期的扭曲小Weyl群公式推广到正特征，并在所有内、外F_q-形式间统一处理加性与乘性混合扭曲。","method":"对整球三元组与大素数p，用移位余切纤维积的F_q有理分量上的环面平均匹配扭曲小Weyl群；一般正特征用Jordan分解解耦乘性与加性扭曲，归约到幂幺中心化子分层的紧支上同调；非平凡加性特征下在显式prime-to-p与线性化假设下用相对Fourier–Deligne变换把群侧上同调转移到余切侧。","result":"大素数p下周期一致表为带符号环面平均之和，扭曲小Weyl群与特征零情形一致；一般正特征下得到乘性与加性扭曲的解耦归约；非平凡加性特征下获得周期在F_q^×缩放加性特征下的不变性，且当Borel–稳定子交光滑时得到扭曲小Weyl群公式。","conclusion":"建立了正特征球簇Deligne–Lusztig特征周期的统一刻画：Jordan分解与相对Fourier–Deligne变换提供群侧到余切侧的转移机制，并在Borel–稳定子交光滑假设下恢复扭曲小Weyl群公式。"}}
+          {"id":"2612.41654","primary":"math.RT"}
+          JSONL
+      - name: Read embedded records 106 to 106
+        run: |
+          cat >> "$RUNNER_TEMP/arxiv-input.jsonl" <<'JSONL'
+          {"id":"2612.41498","primary":"math.RT"}
+          JSONL
+      - name: Preview counts
+        if: ${{ !inputs.generate_ai }}
+        env:
+          GENERATE_AI: 'false'
+          REPAIR_OTHER_DAYS: ${{ inputs.repair_other_days }}
+        run: python3 "$RUNNER_TEMP/backfill.py"
+
+      - name: Restore data and generate only missing summaries
+        if: inputs.generate_ai
+        env:
+          GENERATE_AI: 'true'
+          REPAIR_OTHER_DAYS: ${{ inputs.repair_other_days }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+          MODEL_NAME: ${{ vars.MODEL_NAME }}
+          CATEGORIES: ${{ vars.CATEGORIES }}
+        run: .venv/bin/python "$RUNNER_TEMP/backfill.py"
+
+      - name: Push a review branch
+        if: inputs.generate_ai
+        run: |
+          set -euo pipefail
+          branch="backfill-20261229-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git switch -c "$branch"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- assets/file-list.txt data/2026-12-29.jsonl
+          for day in 29 30 31; do
+            for path in "data/2026-12-${day}_AI_enhanced_Chinese.jsonl" "data/2026-12-${day}.md"; do
+              if test -f "$path"; then git add -- "$path"; fi
+            done
+          done
+          if git diff --cached --quiet; then
+            echo '没有新内容，无需合并。' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git diff --cached --stat
+          git commit -m "Backfill 2026-12-29 arXiv papers and repair missing summaries"
+          git push origin "HEAD:refs/heads/$branch"
+          echo "[查看差异并创建 Pull Request]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$branch?expand=1)" >> "$GITHUB_STEP_SUMMARY"
