@@ -1,10 +1,9 @@
 import os
 import json
+import re
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict
-from queue import Queue
-from threading import Lock
 from pydantic import ValidationError
 
 import dotenv
@@ -25,12 +24,45 @@ if os.path.exists('.env'):
 template = open("template.txt", "r").read()
 system = open("system.txt", "r").read()
 
+
 def parse_args():
     """解析命令行参数"""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data", type=str, required=True, help="jsonline data file")
+    parser.add_argument("--data", type=str, required=True, help="Path to the jsonline data file")
     parser.add_argument("--max_workers", type=int, default=5, help="Maximum number of parallel workers")
     return parser.parse_args()
+
+
+def validated_ai(value):
+    """正常输出与修复后的结果使用相同的五字段校验。"""
+    ai = Structure.model_validate(value).model_dump()
+    if any(v.strip() in ("", "...", "…", "Error") for v in ai.values()):
+        raise ValueError("Empty or placeholder field in AI summary")
+    return ai
+
+
+def recover_ai(message):
+    """只解析工具参数，优先处理最后一次工具调用，跳过思考中的示例。"""
+    marker = "Function Structure arguments:"
+    if marker not in message:
+        return None
+    raw = message.split(marker, 1)[1].split("are not valid JSON", 1)[0].strip()
+    if "<tool_call>" in raw:
+        raw = raw.rsplit("<tool_call>", 1)[1].split("</tool_call>", 1)[0].strip()
+    elif "</think>" in raw:
+        raw = raw.rsplit("</think>", 1)[1].strip() or raw.split("</think>", 1)[0].strip()
+    raw = raw.removesuffix("</tool_call>").strip()
+    # 先保留所有合法 JSON 转义。仅在解析失败时修复非法的 LaTeX 反斜杠。
+    try:
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError:
+            value = json.loads(re.sub(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\',
+                                       lambda m: '\\\\' if m[0] == '\\' else m[0], raw))
+        return validated_ai(value)
+    except ValueError:
+        return None
+
 
 def process_single_item(chain, item: Dict, language: str) -> Dict:
     """处理单个数据项"""
@@ -39,89 +71,75 @@ def process_single_item(chain, item: Dict, language: str) -> Dict:
             "language": language,
             "content": item['summary']
         })
-        item['AI'] = response.model_dump()
-    except (langchain_core.exceptions.OutputParserException, ValidationError) as e:
-        # 尝试从错误信息中提取 JSON 字符串并修复
-        error_msg = str(e)
-        if "Function Structure arguments:" in error_msg:
-            try:
-                # 提取 JSON 字符串
-                json_str = error_msg.split("Function Structure arguments:", 1)[1].strip().split('are not valid JSON')[0].strip()
-                # 预处理 LaTeX 数学符号 - 使用四个反斜杠来确保正确转义
-                json_str = json_str.replace('\\', '\\\\')
-                # 尝试解析修复后的 JSON
-                fixed_data = json.loads(json_str)
-                item['AI'] = fixed_data
-                return item
-            except Exception as json_e:
-                print(f"Failed to fix JSON for {item['id']}: {json_e} {json_str}", file=sys.stderr)
-        
-        # 如果修复失败，返回错误状态
-        item['AI'] = {
-            "tldr": "Error",
-            "motivation": "Error",
-            "method": "Error",
-            "result": "Error",
-            "conclusion": "Error"
-        }
-    return item
+        ai = validated_ai(response)
+    except langchain_core.exceptions.OutputParserException as e:
+        ai = recover_ai(str(e))
+        if ai is None:
+            raise ValueError("Could not recover a valid tool response") from e
+        print(f"Recovered AI summary for {item['id']}", file=sys.stderr)
+    return {**item, "AI": ai}
+
 
 def process_all_items(data: List[Dict], model_name: str, language: str, max_workers: int) -> List[Dict]:
     """并行处理所有数据项"""
     llm = ChatOpenAI(model=model_name).with_structured_output(Structure, method="function_calling")
     print('Connect to:', model_name, file=sys.stderr)
-    
+
     prompt_template = ChatPromptTemplate.from_messages([
         SystemMessagePromptTemplate.from_template(system),
         HumanMessagePromptTemplate.from_template(template=template)
     ])
-
     chain = prompt_template | llm
-    
-    # 使用线程池并行处理
-    processed_data = [None] * len(data)  # 预分配结果列表
+
+    processed_data = [None] * len(data)
+    failed = 0
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        # 提交所有任务
         future_to_idx = {
             executor.submit(process_single_item, chain, item, language): idx
             for idx, item in enumerate(data)
         }
-        
-        # 使用tqdm显示进度
-        for future in tqdm(
-            as_completed(future_to_idx),
-            total=len(data),
-            desc="Processing items"
-        ):
+        for future in tqdm(as_completed(future_to_idx), total=len(data), desc="Processing items"):
             idx = future_to_idx[future]
             try:
-                result = future.result()
-                processed_data[idx] = result
+                processed_data[idx] = future.result()
             except Exception as e:
-                print(f"Item at index {idx} generated an exception: {e}", file=sys.stderr)
-                # 保持原始数据
-                processed_data[idx] = data[idx]
-    
+                # 保留原论文，确保 Markdown 转换始终能读取五个字段。
+                failed += 1
+                item = data[idx]
+                status = getattr(e, "status_code", None)
+                reason = type(e).__name__
+                if status is not None:
+                    reason += f" HTTP {status}"
+                elif isinstance(e, ValidationError):
+                    reason += " " + str([err["loc"] for err in e.errors(include_input=False)])
+                print(f"AI failed for {item.get('id', idx)}: {reason}", file=sys.stderr)
+                processed_data[idx] = {
+                    **item,
+                    "AI": dict.fromkeys(Structure.model_fields, "Error"),
+                }
+
+    if failed:
+        print(f"AI summaries unavailable: {failed}/{len(data)}", file=sys.stderr)
+        if failed == len(data):
+            raise RuntimeError("All AI summaries failed. Check the model and API settings.")
     return processed_data
+
 
 def main():
     args = parse_args()
     model_name = os.environ.get("MODEL_NAME", 'deepseek-chat')
     language = os.environ.get("LANGUAGE", 'Chinese')
 
-    # 检查并删除目标文件
     target_file = args.data.replace('.jsonl', f'_AI_enhanced_{language}.jsonl')
     if os.path.exists(target_file):
         os.remove(target_file)
         print(f'Removed existing file: {target_file}', file=sys.stderr)
 
-    # 读取数据
     data = []
     with open(args.data, "r") as f:
         for line in f:
             data.append(json.loads(line))
 
-    # 去重
     seen_ids = set()
     unique_data = []
     for item in data:
@@ -131,19 +149,18 @@ def main():
 
     data = unique_data
     print('Open:', args.data, file=sys.stderr)
-    
-    # 并行处理所有数据
+
     processed_data = process_all_items(
         data,
         model_name,
         language,
         args.max_workers
     )
-    
-    # 保存结果
+
     with open(target_file, "w") as f:
         for item in processed_data:
             f.write(json.dumps(item) + "\n")
+
 
 if __name__ == "__main__":
     main()
